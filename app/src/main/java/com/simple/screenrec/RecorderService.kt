@@ -13,6 +13,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.projection.MediaProjection
@@ -24,11 +25,14 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.view.WindowManager
+import android.widget.Toast
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 class RecorderService : Service() {
+    private class Enc(val codec: MediaCodec, val w: Int, val h: Int, val fps: Int, val mime: String)
+
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private var codec: MediaCodec? = null
@@ -40,6 +44,22 @@ class RecorderService : Service() {
     @Volatile private var muxerStarted = false
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun say(text: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(applicationContext, text, Toast.LENGTH_LONG).show()
+        }
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(
+            2,
+            Notification.Builder(this, "rec")
+                .setContentTitle("ScreenRec")
+                .setContentText(text)
+                .setStyle(Notification.BigTextStyle().bigText(text))
+                .setSmallIcon(android.R.drawable.presence_video_online)
+                .build()
+        )
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP") {
@@ -56,8 +76,9 @@ class RecorderService : Service() {
                 intent.getIntExtra("fps", 60),
                 intent.getBooleanExtra("land", true)
             )
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             stopRec()
+            say("Ошибка: " + (e.message ?: e.toString()))
             stopSelf()
         }
         return START_NOT_STICKY
@@ -85,39 +106,60 @@ class RecorderService : Service() {
         startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
-    private fun createCodec(w: Int, h: Int, fps: Int): MediaCodec {
-        val bitrate = when { fps >= 120 -> 32_000_000; fps >= 90 -> 28_000_000; else -> 24_000_000 }
-        for (mime in arrayOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)) {
-            var c: MediaCodec? = null
-            try {
-                val f = MediaFormat.createVideoFormat(mime, w, h).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                    setInteger(MediaFormat.KEY_BITRATE_MODE,
-                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+    private fun createEncoder(sizes: List<Pair<Int, Int>>, wantFps: Int): Enc {
+        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { it.isEncoder && !it.isSoftwareOnly }
+        val fpsList = listOf(wantFps, 90, 60, 30).filter { it <= wantFps }.distinct()
+        for (fps in fpsList) {
+            for ((w, h) in sizes) {
+                for (mime in arrayOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)) {
+                    for (info in infos) {
+                        if (!info.supportedTypes.any { it.equals(mime, true) }) continue
+                        val vc = try {
+                            info.getCapabilitiesForType(mime).videoCapabilities
+                        } catch (e: Exception) { continue }
+                        if (!vc.areSizeAndRateSupported(w, h, fps.toDouble())) continue
+                        val want = when { fps >= 120 -> 32_000_000; fps >= 90 -> 28_000_000; else -> 24_000_000 }
+                        val bitrate = want.coerceIn(vc.bitrateRange.lower, vc.bitrateRange.upper)
+                        var c: MediaCodec? = null
+                        try {
+                            val f = MediaFormat.createVideoFormat(mime, w, h).apply {
+                                setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                                setInteger(MediaFormat.KEY_BITRATE_MODE,
+                                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                                setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+                            }
+                            c = MediaCodec.createByCodecName(info.name)
+                            c.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            return Enc(c, w, h, fps, mime)
+                        } catch (e: Exception) {
+                            try { c?.release() } catch (_: Exception) {}
+                        }
+                    }
                 }
-                c = MediaCodec.createEncoderByType(mime)
-                c.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                return c
-            } catch (e: Exception) {
-                try { c?.release() } catch (_: Exception) {}
             }
         }
-        throw IllegalStateException("No encoder")
+        throw IllegalStateException("Аппаратный кодек не поддерживает такой режим")
     }
 
-    private fun startRec(code: Int, data: Intent, fps: Int, land: Boolean) {
+    private fun startRec(code: Int, data: Intent, wantFps: Int, land: Boolean) {
         val b = getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
-        val shortS = 1080
-        val longS = ((max(b.width(), b.height()).toFloat() * shortS / min(b.width(), b.height()))
-            .roundToInt() / 16) * 16
-        val w = if (land) longS else shortS
-        val h = if (land) shortS else longS
+        val ratio = max(b.width(), b.height()).toFloat() / min(b.width(), b.height())
+        val shortA = 1080
+        val longA = ((shortA * ratio).roundToInt() / 16) * 16
+        val longB = 1920
+        val shortB = ((longB / ratio).roundToInt() / 16) * 16
+        val sizes = listOf(Pair(longA, shortA), Pair(longB, shortB)).map {
+            if (land) it else Pair(it.second, it.first)
+        }
+
+        val enc = createEncoder(sizes, wantFps)
+        codec = enc.codec
 
         val cv = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "rec_${System.currentTimeMillis()}.mp4")
@@ -130,8 +172,7 @@ class RecorderService : Service() {
         val m = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         muxer = m
 
-        val c = createCodec(w, h, fps)
-        codec = c
+        val c = enc.codec
         val surface = c.createInputSurface()
         c.start()
 
@@ -144,9 +185,12 @@ class RecorderService : Service() {
 
         running = true
         display = p.createVirtualDisplay(
-            "rec", w, h, resources.displayMetrics.densityDpi,
+            "rec", enc.w, enc.h, resources.displayMetrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null
         )
+
+        val codecName = if (enc.mime == MediaFormat.MIMETYPE_VIDEO_HEVC) "HEVC" else "H.264"
+        say("Запись: ${enc.w}x${enc.h}, ${enc.fps} fps, $codecName")
 
         worker = Thread {
             val info = MediaCodec.BufferInfo()
@@ -170,13 +214,16 @@ class RecorderService : Service() {
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: Throwable) {
+                say("Ошибка кодера: " + (e.message ?: e.toString()))
+            }
         }.also { it.start() }
     }
 
     @Synchronized
     private fun stopRec() {
         val wasRunning = running
+        val hadData = muxerStarted
         running = false
         try { display?.release() } catch (_: Exception) {}
         display = null
@@ -195,8 +242,12 @@ class RecorderService : Service() {
         pfd = null
         uri?.let {
             try {
-                val cv = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-                contentResolver.update(it, cv, null, null)
+                if (hadData) {
+                    val cv = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                    contentResolver.update(it, cv, null, null)
+                } else {
+                    contentResolver.delete(it, null, null)
+                }
             } catch (_: Exception) {}
         }
         uri = null
